@@ -1,0 +1,136 @@
+name: Build fork release
+
+on:
+  schedule:
+    - cron: "7 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: fork-release
+
+jobs:
+  # Runs upstream code (gradle): no secret, nothing to write to.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      release: ${{ steps.tag.outputs.release }}
+      upstream: ${{ steps.tag.outputs.upstream }}
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: fork
+          persist-credentials: false
+
+      - name: Find latest upstream tag
+        id: tag
+        run: |
+          rev=$(cat fork/fork/REVISION)
+          up=$(git ls-remote --tags --refs https://github.com/KGriss/kiborde.git \
+            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          # the tag name comes from another repository and ends up in commands
+          [[ $up =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $rev =~ ^[1-9][0-9]?$ ]] || { echo "Unexpected tag or revision: $up $rev"; exit 1; }
+          echo "upstream=$up" >> "$GITHUB_OUTPUT"
+          echo "release=$up-fork.$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.tag.outputs.release }}
+        run: |
+          if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.check.outputs.skip != 'true'
+        with:
+          repository: KGriss/kiborde
+          ref: refs/tags/${{ steps.tag.outputs.upstream }}
+          path: src
+          persist-credentials: false
+
+      - name: Apply fork patches
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        run: |
+          git config user.name fork-ci && git config user.email fork-ci@localhost
+          git am ../fork/fork/*.patch # a conflict fails loudly: refresh the patch against the new tag
+
+      - name: Set the fork version
+        if: steps.check.outputs.skip != 'true'
+        env:
+          RELEASE: ${{ steps.tag.outputs.release }}
+        working-directory: src
+        run: |
+          f=app/build.gradle.kts
+          rev=$(cat ../fork/fork/REVISION)
+          up=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' $f)
+          [[ $up =~ ^[0-9]+$ ]]
+          code=$((up * 100 + rev))
+          sed -i "s/versionCode = $up\$/versionCode = $code/; s/versionName = \"[^\"]*\"/versionName = \"${RELEASE#v}\"/" $f
+          grep -q "versionCode = $code" $f && grep -q "versionName = \"${RELEASE#v}\"" $f
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: steps.check.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        if: steps.check.outputs.skip != 'true'
+        with:
+          packages: "platforms;android-37.0 build-tools;36.0.0"
+
+      - name: Test and build
+        if: steps.check.outputs.skip != 'true'
+        working-directory: src
+        run: ./gradlew :engine:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.check.outputs.skip != 'true'
+        with:
+          name: unsigned
+          path: src/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+
+  # Holds the signing key: runs nothing from upstream.
+  release:
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned
+
+      - name: Sign
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          RELEASE: ${{ needs.build.outputs.release }}
+          # certificate of the installed app: another key could not update it
+          CERT: 43cd6b601a63aae27c8dbc1eca4e7594b8eee91c01984d3cac2d48f48c9b620d
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/key"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/key" --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEYSTORE_PASSWORD --out "kiborde-$RELEASE-arm64-v8a.apk" app-arm64-v8a-release.apk
+          rm "$RUNNER_TEMP/key"
+          "$tools/apksigner" verify --print-certs "kiborde-$RELEASE-arm64-v8a.apk" | grep -F "$CERT"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.build.outputs.release }}
+          UPSTREAM: ${{ needs.build.outputs.upstream }}
+        run: |
+          gh release create "$RELEASE" "kiborde-$RELEASE-arm64-v8a.apk" -R "$GITHUB_REPOSITORY" --latest \
+            --target "$GITHUB_SHA" --title "Kiborde $RELEASE" \
+            --notes "Kiborde $UPSTREAM + fork patches (see fork/)."

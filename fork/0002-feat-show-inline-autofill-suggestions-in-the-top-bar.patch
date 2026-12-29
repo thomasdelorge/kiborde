@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 14:32:21 +0100
+Subject: [PATCH] feat: show inline autofill suggestions in the top bar
+
+Password managers and other autofill services can now draw their chips
+in the keyboard bar (Android 11+), in the colors of the keyboard theme.
+The chips are clipped to the scrolling row, and typing a key, gliding or
+tapping the chevron brings the usual bar back.
+
+Fixes #10
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ app/build.gradle.kts                          |  1 +
+ .../java/dev/kiborde/ime/InlineAutofill.kt    | 67 +++++++++++++++++++
+ .../java/dev/kiborde/ime/KibordeImeService.kt | 41 +++++++++++-
+ .../dev/kiborde/suggestions/ImeUiState.kt     |  4 ++
+ .../java/dev/kiborde/suggestions/TopBar.kt    | 66 +++++++++++++++++-
+ app/src/main/res/drawable/autofill_chip.xml   |  6 ++
+ app/src/main/res/xml/method.xml               |  3 +-
+ gradle/libs.versions.toml                     |  2 +
+ 8 files changed, 185 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/java/dev/kiborde/ime/InlineAutofill.kt
+ create mode 100644 app/src/main/res/drawable/autofill_chip.xml
+
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 0a39b67..edf0639 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -104,6 +104,7 @@ dependencies {
+     implementation(project(":engine"))
+ 
+     implementation(libs.androidx.core.ktx)
++    implementation(libs.androidx.autofill) // Password manager chips in the top bar.
+     implementation(libs.androidx.customview) // The keys, for screen readers.
+     implementation(libs.androidx.activity.compose)
+     implementation(libs.androidx.lifecycle.runtime.ktx)
+diff --git a/app/src/main/java/dev/kiborde/ime/InlineAutofill.kt b/app/src/main/java/dev/kiborde/ime/InlineAutofill.kt
+new file mode 100644
+index 0000000..cf26572
+--- /dev/null
++++ b/app/src/main/java/dev/kiborde/ime/InlineAutofill.kt
+@@ -0,0 +1,67 @@
++package dev.kiborde.ime
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.drawable.Icon
++import android.os.Build
++import android.util.Size
++import android.view.View
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.view.inputmethod.InlineSuggestion
++import android.view.inputmethod.InlineSuggestionsRequest
++import android.widget.inline.InlinePresentationSpec
++import androidx.annotation.RequiresApi
++import androidx.autofill.inline.UiVersions
++import androidx.autofill.inline.common.TextViewStyle
++import androidx.autofill.inline.common.ViewStyle
++import androidx.autofill.inline.v1.InlineSuggestionUi
++import dev.kiborde.R
++import dev.kiborde.theme.KeyboardTheme
++
++private const val MAX_SUGGESTIONS = 6
++
++/**
++ * Inline autofill (Android 11+): the autofill service (password manager...) draws its own chips,
++ * shown in the top bar. The keyboard cannot read what is in them.
++ */
++@RequiresApi(Build.VERSION_CODES.R)
++object InlineAutofill {
++    // UiVersions is the documented way to build the styles; lint flags it as library-restricted.
++    @SuppressLint("RestrictedApi")
++    fun request(context: Context, theme: KeyboardTheme): InlineSuggestionsRequest {
++        // Without a style the chips are white whatever the keyboard theme.
++        val chip = ViewStyle.Builder()
++            .setBackground(Icon.createWithResource(context, R.drawable.autofill_chip).setTint(theme.keyBackground))
++            .build()
++        fun text(color: Int) = TextViewStyle.Builder().setTextColor(color).build()
++        val style = InlineSuggestionUi.newStyleBuilder()
++            .setChipStyle(chip)
++            .setSingleIconChipStyle(chip)
++            .setTitleStyle(text(theme.keyText))
++            .setSubtitleStyle(text(theme.keyHintText))
++            .build()
++        val styles = UiVersions.newStylesBuilder()
++            .addStyle(style)
++            .build()
++        val density = context.resources.displayMetrics.density
++        fun dp(value: Int) = (value * density).toInt()
++        val spec = InlinePresentationSpec.Builder(Size(dp(40), dp(32)), Size(dp(280), dp(44)))
++            .setStyle(styles)
++            .build()
++        return InlineSuggestionsRequest.Builder(listOf(spec))
++            .setMaxSuggestionCount(MAX_SUGGESTIONS)
++            .build()
++    }
++
++    /** Inflates the chips, then calls [onReady] once with those that worked, in the service's order. */
++    fun inflate(context: Context, suggestions: List<InlineSuggestion>, onReady: (List<View>) -> Unit) {
++        val views = arrayOfNulls<View>(suggestions.size)
++        var pending = suggestions.size
++        suggestions.forEachIndexed { index, suggestion ->
++            suggestion.inflate(context, Size(WRAP_CONTENT, WRAP_CONTENT), context.mainExecutor) { view ->
++                views[index] = view
++                if (--pending == 0) onReady(views.filterNotNull())
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/dev/kiborde/ime/KibordeImeService.kt b/app/src/main/java/dev/kiborde/ime/KibordeImeService.kt
+index 401c523..20b4d1a 100644
+--- a/app/src/main/java/dev/kiborde/ime/KibordeImeService.kt
++++ b/app/src/main/java/dev/kiborde/ime/KibordeImeService.kt
+@@ -1,9 +1,10 @@
+ package dev.kiborde.ime
+ 
+-import android.os.Build
+ import android.content.Intent
+ import android.content.res.Configuration
+ import android.inputmethodservice.InputMethodService
++import android.os.Build
++import android.os.Bundle
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.SystemClock
+@@ -11,9 +12,12 @@ import android.view.KeyEvent
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.inputmethod.EditorInfo
++import android.view.inputmethod.InlineSuggestionsRequest
++import android.view.inputmethod.InlineSuggestionsResponse
+ import android.view.inputmethod.InputMethodManager
+ import android.widget.FrameLayout
+ import android.widget.LinearLayout
++import androidx.annotation.RequiresApi
+ import androidx.compose.foundation.background
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.fillMaxSize
+@@ -39,10 +43,10 @@ import androidx.savedstate.SavedStateRegistryOwner
+ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+ import dev.kiborde.R
+ import dev.kiborde.engine.KeyboardGeometry
+-import dev.kiborde.feature.clipboard.ClipboardRepository
+-import dev.kiborde.feature.emoji.EmojiRepository
+ import dev.kiborde.engine.Suggestion
+ import dev.kiborde.engine.TouchPoint
++import dev.kiborde.feature.clipboard.ClipboardRepository
++import dev.kiborde.feature.emoji.EmojiRepository
+ import dev.kiborde.keyboard.layout.Key
+ import dev.kiborde.keyboard.layout.KeyIcon
+ import dev.kiborde.keyboard.layout.KeyType
+@@ -216,8 +220,34 @@ class KibordeImeService : InputMethodService(),
+         applySettingsToViews()
+     }
+ 
++    // ============================================================================== inline autofill
++
++    /** Outdates chips still being inflated when newer ones arrive or the field changes. */
++    private var autofillGeneration = 0
++
++    private fun clearAutofill() {
++        autofillGeneration++
++        ui.autofill = emptyList()
++    }
++
++    @RequiresApi(Build.VERSION_CODES.R)
++    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest =
++        InlineAutofill.request(this, KeyboardTheme.resolve(this, prefs.theme))
++
++    @RequiresApi(Build.VERSION_CODES.R)
++    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
++        clearAutofill()
++        val suggestions = response.inlineSuggestions
++        if (suggestions.isEmpty()) return false
++        val generation = autofillGeneration
++        InlineAutofill.inflate(this, suggestions) { if (generation == autofillGeneration) ui.autofill = it }
++        return true
++    }
++
+     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+         super.onStartInput(info, restarting)
++        // Before the request for this field's chips: theirs cannot be lost here.
++        if (!restarting) clearAutofill()
+         // Only true at this moment: the info is not updated when the keyboard is shown again later.
+         inputLogic.setInitialSelection(info?.initialSelStart ?: -1, info?.initialSelEnd ?: -1)
+     }
+@@ -250,6 +280,7 @@ class KibordeImeService : InputMethodService(),
+ 
+     override fun onFinishInputView(finishingInput: Boolean) {
+         super.onFinishInputView(finishingInput)
++        clearAutofill()
+         keyboardView?.cancelAllPointers()
+         if (voice.isListening) voice.cancel()
+         // Not at once: the password itself may be copied from another app right now.
+@@ -603,6 +634,7 @@ class KibordeImeService : InputMethodService(),
+         voice.cancel()
+         val touch = if (!x.isNaN() && (key.isLetter || key.output == "'")) TouchPoint(x, y) else TouchPoint.NONE
+         if (ui.toolbarRequested && key.isLetter) ui.toolbarRequested = false
++        clearAutofill() // A word is being typed: the bar goes back to the words.
+         inputLogic.onCharacter(text, touch)
+     }
+ 
+@@ -697,6 +729,7 @@ class KibordeImeService : InputMethodService(),
+     }
+ 
+     override fun onGesture(points: List<TouchPoint>, times: List<Long>) {
++        clearAutofill()
+         if (ui.internalEditor == null) inputLogic.onGesture(points, times)
+     }
+ 
+@@ -770,6 +803,8 @@ class KibordeImeService : InputMethodService(),
+         if (panel != null) openPanel(panel) else startVoice()
+     }
+ 
++    override fun onDismissAutofill() = clearAutofill()
++
+     override fun onToggleToolbar() {
+         ui.toolbarRequested = !ui.toolbarRequested
+     }
+diff --git a/app/src/main/java/dev/kiborde/suggestions/ImeUiState.kt b/app/src/main/java/dev/kiborde/suggestions/ImeUiState.kt
+index eb3a348..9117890 100644
+--- a/app/src/main/java/dev/kiborde/suggestions/ImeUiState.kt
++++ b/app/src/main/java/dev/kiborde/suggestions/ImeUiState.kt
+@@ -1,5 +1,6 @@
+ package dev.kiborde.suggestions
+ 
++import android.view.View
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
+@@ -47,6 +48,7 @@ interface TopBarActions {
+     fun onRemovalCancelled()
+     fun onToolbarAction(action: ToolbarAction)
+     fun onToggleToolbar()
++    fun onDismissAutofill()
+     fun onOpenSettings()
+     fun onToggleOneHanded()
+     fun onClosePanel()
+@@ -73,6 +75,8 @@ class ImeUiState {
+     var internalEditor by mutableStateOf<InternalEditor?>(null)
+     var voiceListening by mutableStateOf(false)
+     var recentClip by mutableStateOf<String?>(null)
++    /** Chips of the autofill service, shown instead of the toolbar or the strip. */
++    var autofill by mutableStateOf(emptyList<View>())
+     var message by mutableStateOf<String?>(null)
+     var pendingRemoval by mutableStateOf<String?>(null)
+     var oneHanded by mutableStateOf("off")
+diff --git a/app/src/main/java/dev/kiborde/suggestions/TopBar.kt b/app/src/main/java/dev/kiborde/suggestions/TopBar.kt
+index 2744083..1fda6c5 100644
+--- a/app/src/main/java/dev/kiborde/suggestions/TopBar.kt
++++ b/app/src/main/java/dev/kiborde/suggestions/TopBar.kt
+@@ -1,5 +1,15 @@
+ package dev.kiborde.suggestions
+ 
++import android.content.Context
++import android.graphics.Rect
++import android.view.Gravity
++import android.view.ViewGroup
++import android.view.ViewGroup.LayoutParams.MATCH_PARENT
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++import android.widget.FrameLayout
++import android.widget.HorizontalScrollView
++import android.widget.LinearLayout
++import androidx.compose.ui.viewinterop.AndroidView
+ import androidx.compose.animation.AnimatedContent
+ import androidx.compose.animation.core.RepeatMode
+ import androidx.compose.animation.core.animateFloat
+@@ -90,6 +100,7 @@ fun TopBar(state: ImeUiState, actions: TopBarActions) {
+             state.voiceListening -> BarMode.VOICE
+             state.panel != PanelId.KEYBOARD && !state.panelAboveKeys -> BarMode.PANEL
+             state.pendingRemoval != null -> BarMode.REMOVAL
++            state.autofill.isNotEmpty() -> BarMode.AUTOFILL
+             state.showToolbar && state.suggestionsEnabled && !state.strip.isEmpty && state.toolbarRequested -> BarMode.TOOLBAR_CLOSABLE
+             state.showToolbar -> BarMode.TOOLBAR
+             else -> BarMode.SUGGESTIONS
+@@ -104,6 +115,7 @@ fun TopBar(state: ImeUiState, actions: TopBarActions) {
+                 BarMode.MESSAGE -> MessageBar(state.message.orEmpty(), fg)
+                 BarMode.VOICE -> VoiceBar(state, actions, fg)
+                 BarMode.PANEL -> PanelHeader(state, actions, fg)
++                BarMode.AUTOFILL -> AutofillRow(state, actions)
+                 BarMode.REMOVAL -> RemovalBar(state.pendingRemoval.orEmpty(), actions, fg, Color(theme.accent))
+                 // The close chevron is part of the mode: the outgoing row must not re-layout
+                 // (and jump) while it fades out.
+@@ -115,7 +127,7 @@ fun TopBar(state: ImeUiState, actions: TopBarActions) {
+     }
+ }
+ 
+-private enum class BarMode { MESSAGE, VOICE, PANEL, REMOVAL, TOOLBAR, TOOLBAR_CLOSABLE, SUGGESTIONS }
++private enum class BarMode { MESSAGE, VOICE, PANEL, REMOVAL, AUTOFILL, TOOLBAR, TOOLBAR_CLOSABLE, SUGGESTIONS }
+ 
+ @Composable
+ private fun BarIconButton(
+@@ -278,6 +290,58 @@ private fun ToolbarRow(state: ImeUiState, actions: TopBarActions, closable: Bool
+     }
+ }
+ 
++@Composable
++private fun AutofillRow(state: ImeUiState, actions: TopBarActions) {
++    Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
++        BarIconButton(Icons.Outlined.KeyboardArrowDown, stringResource(R.string.kb_back), Color(state.theme.accent), width = 40.dp) {
++            actions.onFeedback(); actions.onDismissAutofill()
++        }
++        // The chips are surfaces of another process: plain Android views, not Compose.
++        AndroidView(
++            factory = { context ->
++                ChipScroller(context).apply {
++                    isHorizontalScrollBarEnabled = false
++                    addView(LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }, FrameLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
++                }
++            },
++            update = { scroll ->
++                val row = scroll.getChildAt(0) as LinearLayout
++                row.removeAllViews()
++                for (chip in state.autofill) {
++                    (chip.parent as? ViewGroup)?.removeView(chip)
++                    row.addView(chip)
++                }
++            },
++            modifier = Modifier.weight(1f).fillMaxHeight(),
++        )
++    }
++}
++
++/**
++ * The chips are surfaces drawn over the keyboard window, which scrolling does not clip:
++ * without this they would cover the back chevron (see AOSP's InlineContentClipView).
++ */
++private class ChipScroller(context: Context) : HorizontalScrollView(context) {
++    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
++        super.onLayout(changed, l, t, r, b)
++        clipChips()
++    }
++
++    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
++        super.onScrollChanged(l, t, oldl, oldt)
++        clipChips()
++    }
++
++    private fun clipChips() {
++        val row = getChildAt(0) as ViewGroup
++        for (i in 0 until row.childCount) {
++            val chip = row.getChildAt(i)
++            val left = scrollX - chip.left
++            chip.clipBounds = Rect(left, 0, left + width, chip.height)
++        }
++    }
++}
++
+ @Composable
+ private fun PanelHeader(state: ImeUiState, actions: TopBarActions, fg: Color) {
+     Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+diff --git a/app/src/main/res/drawable/autofill_chip.xml b/app/src/main/res/drawable/autofill_chip.xml
+new file mode 100644
+index 0000000..fec6058
+--- /dev/null
++++ b/app/src/main/res/drawable/autofill_chip.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Background of an autofill chip, tinted with the theme's key color. -->
++<shape xmlns:android="http://schemas.android.com/apk/res/android">
++    <solid android:color="#FFFFFF" />
++    <corners android:radius="10dp" />
++</shape>
+diff --git a/app/src/main/res/xml/method.xml b/app/src/main/res/xml/method.xml
+index 0582cd7..ac0fc7d 100644
+--- a/app/src/main/res/xml/method.xml
++++ b/app/src/main/res/xml/method.xml
+@@ -2,7 +2,8 @@
+ <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+     android:settingsActivity="dev.kiborde.settings.SettingsActivity"
+     android:supportsSwitchingToNextInputMethod="true"
+-    android:isDefault="false">
++    android:isDefault="false"
++    android:supportsInlineSuggestions="true">
+     <subtype
+         android:icon="@drawable/ic_keyboard"
+         android:imeSubtypeExtraValue="KeyboardLayoutSet=fr_azerty,AsciiCapable,EmojiCapable"
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index bd75ac5..103d302 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -3,6 +3,7 @@ agp = "9.1.1"
+ kotlin = "2.3.20"
+ coroutines = "1.11.0"
+ coreKtx = "1.18.0"
++autofill = "1.3.0"
+ activityCompose = "1.13.0"
+ composeBom = "2026.12.00"
+ lifecycle = "2.11.1"
+@@ -14,6 +15,7 @@ junit = "4.13.2"
+ orgJson = "20250517"
+ 
+ [libraries]
++androidx-autofill = { group = "androidx.autofill", name = "autofill", version.ref = "autofill" }
+ androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+ androidx-customview = { group = "androidx.customview", name = "customview", version = "1.1.0" }
+ androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+-- 
+2.47.3
+
